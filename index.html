@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AR Emotion Jewelry - 16 Elements</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #000; font-family: 'Helvetica Neue', Arial, sans-serif; }
+  canvas { display: block; position: absolute; top: 0; left: 0; z-index: 1; }
+
+  /* HUD 分析面板 */
+  #analysis-hud {
+    position: absolute; top: 15%; left: 50%; transform: translate(-50%, -50%);
+    text-align: center; color: white; z-index: 9999; pointer-events: none;
+    opacity: 0; transition: opacity 0.5s;
+    background: rgba(0, 0, 0, 0.6); padding: 20px; border-radius: 15px;
+    backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.2);
+    width: 320px;
+  }
+  #main-emotion-title { font-size: 32px; font-weight: bold; margin: 0; text-shadow: 0 0 10px rgba(255,255,255,0.5); }
+  #main-emotion-group { font-size: 14px; letter-spacing: 3px; color: #ddd; margin-bottom: 10px; text-transform: uppercase;}
+  
+  /* 详细百分比列表 */
+  .stat-row { display: flex; justify-content: space-between; font-size: 12px; margin: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.1); padding-bottom: 2px;}
+  .stat-name { color: #ccc; }
+  .stat-val { font-weight: bold; }
+
+  /* 引导提示 */
+  #guide-text {
+    position: absolute; bottom: 15%; left: 50%; transform: translateX(-50%);
+    color: #00E676; font-size: 16px; background: rgba(0,0,0,0.8);
+    padding: 10px 30px; border-radius: 50px; z-index: 9999;
+    opacity: 0; transition: all 1s; border: 1px solid #00E676; letter-spacing: 2px;
+  }
+
+  /* 侧边栏 */
+  #sidebar {
+    position: absolute; left: -100px; top: 50%; transform: translateY(-50%);
+    z-index: 9999; display: flex; flex-direction: column; gap: 15px;
+    transition: left 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+  }
+  .btn {
+    width: 60px; height: 60px; border-radius: 50%;
+    background: rgba(30, 30, 30, 0.7); border: 1px solid rgba(255, 255, 255, 0.3);
+    color: white; font-size: 11px; cursor: pointer; transition: all 0.3s;
+    backdrop-filter: blur(5px); display: flex; align-items: center; justify-content: center;
+    flex-direction: column; box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.9); color: #000; transform: scale(1.1); }
+  .btn.active { background: #fff; color: #000; border-color: #fff; transform: scale(1.15); box-shadow: 0 0 15px rgba(255,255,255,0.8); }
+
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.6.0/p5.min.js"></script>
+<script src="clmtrackr.js"></script>
+<script src="models/model_pca_20_svm.js"></script>
+</head>
+<body>
+
+<div id="analysis-hud">
+  <div id="main-emotion-title">分析中...</div>
+  <div id="main-emotion-group">DETECTING</div>
+  <div id="stats-list">
+    </div>
+</div>
+
+<div id="guide-text"></div>
+
+<div id="sidebar">
+  <button class="btn" onclick="setPart('BROWS')">眉毛</button>
+  <button class="btn" onclick="setPart('EYES')">眼睛</button>
+  <button class="btn" onclick="setPart('NOSE')">鼻子</button>
+  <button class="btn" onclick="setPart('MOUTH')">嘴巴</button>
+  <button class="btn" onclick="setPart('EARS')">耳朵</button>
+</div>
+
+<script>
+let capture, tracker;
+let vidW = 640, vidH = 480;
+let pModel = window.pModel; 
+
+// --- 资源变量 ---
+let assets = {}; // 存储所有加载的图片
+let my3DModel;   // 3D模型
+
+// --- 状态变量 ---
+let appState = 'INIT'; // INIT -> ANALYZING -> INTERACTIVE
+let stateTimer = 0;
+const DETECTION_TIME = 4000; // 分析时间 4秒
+let currentPart = null;
+
+// --- 情绪数据定义 ---
+// 注意：file 属性对应 assets 文件夹里的文件名
+const EMOTIONS = [
+  // 红色组 (Red)
+  { name: "暴怒", group: "red", file: "暴怒.png", color: "#FF3333", metrics: { mouth: 0.1, eye: 0.25, brow: 0.5, tilt: 0.05 } },
+  { name: "厌恶", group: "red", file: "厌恶.png", color: "#D32F2F", metrics: { mouth: 0.12, eye: 0.2, brow: 0.45, tilt: 0.06 } },
+  { name: "恐惧", group: "red", file: "恐惧.png", color: "#FF6666", metrics: { mouth: 0.08, eye: 0.15, brow: 0.4, tilt: 0.05 } },
+  { name: "疲劳", group: "red", file: "疲劳.png", color: "#B71C1C", metrics: { mouth: 0.04, eye: 0.1, brow: 0.35, tilt: 0.02 } },
+
+  // 黄色组 (Yellow)
+  { name: "欣喜", group: "yellow", file: "欣喜.png", color: "#FFD600", metrics: { mouth: 0.6, eye: 0.1, brow: 0.05, tilt: 0 } },
+  { name: "惊讶", group: "yellow", file: "惊讶.png", color: "#FFEB3B", metrics: { mouth: 0.6, eye: 0.7, brow: 0.6, tilt: 0.02 } },
+  { name: "警觉", group: "yellow", file: "警觉.png", color: "#FBC02D", metrics: { mouth: 0.5, eye: 0.3, brow: 0.2, tilt: 0.05 } },
+  { name: "好奇", group: "yellow", file: "好奇.png", color: "#FFEE58", metrics: { mouth: 0.25, eye: 0.2, brow: 0.15, tilt: 0.05 } },
+
+  // 蓝色组 (Blue)
+  { name: "悲痛", group: "blue", file: "悲痛.png", color: "#2962FF", metrics: { mouth: 0.1, eye: 0.05, brow: 0.15, tilt: 0.1 } }, 
+  { name: "无聊", group: "blue", file: "无聊.png", color: "#448AFF", metrics: { mouth: 0.05, eye: 0.02, brow: 0.1, tilt: 0.12 } },
+  { name: "困惑", group: "blue", file: "困惑.png", color: "#2979FF", metrics: { mouth: 0.02, eye: 0.02, brow: 0.12, tilt: 0.15 } },
+  { name: "忧虑", group: "blue", file: "忧虑.png", color: "#82B1FF", metrics: { mouth: 0.08, eye: 0.03, brow: 0.18, tilt: 0.1 } },
+
+  // 绿色组 (Green)
+  { name: "宁静", group: "green", file: "宁静.png", color: "#00C853", metrics: { mouth: 0.2, eye: 0.05, brow: 0.02, tilt: 0 } },
+  { name: "认可", group: "green", file: "认可.png", color: "#69F0AE", metrics: { mouth: 0.2, eye: 0.1, brow: 0.05, tilt: 0 } },
+  { name: "钦佩", group: "green", file: "钦佩.png", color: "#B9F6CA", metrics: { mouth: 0.25, eye: 0.2, brow: 0.1, tilt: 0.05 } },
+  { name: "分心", group: "green", file: "分心.png", color: "#00E676", metrics: { mouth: 0.1, eye: 0.2, brow: 0.0, tilt: 0.1 } }
+];
+
+let currentMetrics = { mouth: 0, eye: 0, brow: 0, tilt: 0 };
+let emotionScores = new Array(16).fill(0);
+let finalDominantEmotion = null; 
+let finalTop3 = []; 
+let smoothColor;
+
+function preload() {
+    // 批量加载所有图片
+    EMOTIONS.forEach(emo => {
+        try {
+            assets[emo.name] = loadImage('assets/' + emo.file);
+        } catch(e) { console.log('Image not found:', emo.file); }
+    });
+    
+    // 如果有 obj 3D 模型，取消下面注释
+    // try { my3DModel = loadModel('assets/my_model.obj', true); } catch(e) {}
+}
+
+function setup() {
+  let cnv = createCanvas(windowWidth, windowHeight, WEBGL);
+  cnv.elt.getContext('webgl', { preserveDrawingBuffer: true, willReadFrequently: true });
+
+  capture = createCapture(VIDEO);
+  capture.size(vidW, vidH);
+  capture.hide();
+
+  if (typeof pModel === 'undefined') {
+    alert("模型加载失败"); return;
+  }
+  tracker = new clm.tracker();
+  tracker.init(pModel); 
+  tracker.start(capture.elt);
+
+  smoothColor = color(200); 
+}
+
+function windowResized() { resizeCanvas(windowWidth, windowHeight); }
+
+function setPart(part) {
+  currentPart = part;
+  appState = 'INTERACTIVE';
+  
+  document.getElementById('analysis-hud').style.opacity = 0; 
+  document.getElementById('guide-text').innerHTML = `正在生成: <span style="color:${finalDominantEmotion.color}">${finalDominantEmotion.group.toUpperCase()}</span> 元素`;
+
+  let btns = document.querySelectorAll('.btn');
+  btns.forEach(b => b.classList.remove('active'));
+  event.currentTarget.classList.add('active');
+}
+
+function draw() {
+  background(0);
+  noStroke();
+  
+  if (capture.width === 0) return;
+
+  // 1. 视频背景
+  push();
+  noLights();
+  translate(0, 0, -500); scale(-1, 1);
+  texture(capture);
+  plane(width * 1.5, height * 1.5); 
+  pop();
+
+  // 2. 追踪
+  let positions = tracker.getCurrentPosition();
+  
+  if (positions.length > 0) {
+    
+    // --- 状态逻辑 ---
+    
+    if (appState === 'INIT') {
+        appState = 'ANALYZING';
+        stateTimer = millis();
+        document.getElementById('analysis-hud').style.opacity = 1;
+    } 
+    else if (appState === 'ANALYZING') {
+        let elapsed = millis() - stateTimer;
+        
+        // 持续计算
+        calculateCurrentMetrics(positions);
+        matchEmotions();
+        
+        let result = calculatePercentages(); 
+        
+        smoothColor = lerpColor(smoothColor, color(result.dominant.color), 0.1);
+        
+        // 渲染 3D 环 (第一阶段)
+        draw3DJewelry(positions, smoothColor);
+        
+        // 更新 UI
+        updateHUD(result.dominant, result.top3);
+
+        // 时间到，锁定数据，进入引导
+        if (elapsed > DETECTION_TIME) {
+             finalDominantEmotion = result.dominant;
+             finalTop3 = result.top3; 
+             document.getElementById('guide-text').style.opacity = 1;
+             document.getElementById('guide-text').innerHTML = "情绪捕获完成。请点击左侧五官生成元素。";
+             document.getElementById('sidebar').style.left = '20px';
+        }
+    }
+    else if (appState === 'INTERACTIVE' && currentPart) {
+        // 第二阶段：使用锁定的 finalDominantEmotion
+        
+        // 渲染 2D 多元素
+        push();
+        translate(-width/2, -height/2);
+        drawGroupElements(positions, finalDominantEmotion);
+        pop();
+    }
+
+  } else {
+    // 丢失人脸
+    appState = 'INIT';
+    document.getElementById('analysis-hud').style.opacity = 0;
+    document.getElementById('sidebar').style.left = '-100px';
+    document.getElementById('guide-text').style.opacity = 0;
+  }
+}
+
+// --- 核心算法：百分比归一化 ---
+function calculatePercentages() {
+    let temp = emotionScores.map((score, index) => {
+        return { score: score, ...EMOTIONS[index] };
+    });
+    
+    temp.sort((a, b) => b.score - a.score);
+    let top3 = temp.slice(0, 3);
+    
+    let totalScore = top3.reduce((sum, item) => sum + item.score, 0);
+    if (totalScore === 0) totalScore = 1;
+    
+    // 归一化为 100%
+    let p1 = Math.round((top3[0].score / totalScore) * 100);
+    let p2 = Math.round((top3[1].score / totalScore) * 100);
+    let p3 = 100 - p1 - p2;
+    if(p3 < 0) p3 = 0; 
+    
+    top3[0].percent = p1;
+    top3[1].percent = p2;
+    top3[2].percent = p3;
+    
+    return {
+        dominant: top3[0], 
+        top3: top3
+    };
+}
+
+// --- 3D 绘制 (第一阶段) ---
+function draw3DJewelry(pos, col) {
+  let noseX = map(pos[62][0], 0, vidW, width, 0); 
+  let noseY = map(pos[62][1], 0, vidH, 0, height);
+  let faceW = dist(map(pos[0][0],0,vidW,width,0), 0, map(pos[14][0],0,vidW,width,0), 0);
+  
+  push();
+  ambientLight(150);
+  pointLight(255, 255, 255, width/2, height/2, 500);
+  
+  translate(noseX - width/2, noseY - height/2, 0); 
+  
+  let rotY = map(pos[0][0] - pos[14][0], -100, 100, -0.5, 0.5); 
+  rotateY(rotY); rotateZ(frameCount * 0.01); 
+  scale(faceW / 140); 
+  
+  emissiveMaterial(col);
+  specularMaterial(255);
+  shininess(20);
+
+  if (my3DModel) {
+    rotateX(PI); model(my3DModel);
+  } else {
+    torus(60, 3); 
+    for(let i=0; i<3; i++) {
+        push();
+        rotateY(frameCount * 0.05 + (i*TWO_PI/3));
+        translate(75, 0, 0);
+        sphere(8);
+        pop();
+    }
+  }
+  pop();
+}
+
+// --- 2D 多元素绘制 (第二阶段) ---
+function drawGroupElements(pos, domEmo) {
+  // 确定要显示的3张图片：根据主导色组，取出该色组下的前3个情绪图片
+  let targetGroup = domEmo.group;
+  let groupImages = EMOTIONS.filter(e => e.group === targetGroup).slice(0, 3);
+  
+  // 获取目标位置
+  let targetPos = getTargetFeaturePosition(pos);
+  
+  // 动画速度（比原来慢）
+  let t = frameCount * 0.02; 
+
+  for (let i = 0; i < 3; i++) {
+      let emoObj = groupImages[i];
+      let img = assets[emoObj.name]; 
+      
+      if (!img) continue;
+
+      push();
+      
+      // 围绕中心旋转布局 (更缓慢)
+      let angle = (TWO_PI / 3) * i + t * 0.5; // 旋转速度降低
+      let radius = 60 + sin(t * 1.5 + i) * 8; // 呼吸半径减小
+      let offsetX = cos(angle) * radius;
+      let offsetY = sin(angle) * radius;
+      
+      translate(targetPos.x + offsetX, targetPos.y + offsetY);
+      
+      // 动画：尺寸呼吸 (更平缓)
+      let scaleAnim = 1.0 + sin(t * 2 + i) * 0.15; // 呼吸强度降低
+      scale(scaleAnim * 0.2); // *** 缩小一半: 0.4 -> 0.2 ***
+      
+      // 动画：轻微自转 (更平缓)
+      rotate(sin(t * 0.5 + i) * 0.1); 
+      
+      imageMode(CENTER);
+      // *** 移除 Tint 渲染，保持图片原有颜色 ***
+      image(img, 0, 0);
+      
+      pop();
+  }
+}
+
+function getTargetFeaturePosition(pos) {
+    let targetIdx;
+    if (currentPart === 'BROWS') targetIdx = 33; 
+    else if (currentPart === 'EYES') targetIdx = 27; 
+    else if (currentPart === 'NOSE') targetIdx = 62;
+    else if (currentPart === 'MOUTH') targetIdx = 60;
+    else if (currentPart === 'EARS') targetIdx = 0; 
+    
+    let x = map(pos[targetIdx][0], 0, vidW, width, 0); 
+    let y = map(pos[targetIdx][1], 0, vidH, 0, height);
+    return createVector(x, y);
+}
+
+// --- 辅助函数 ---
+function calculateCurrentMetrics(pos) {
+  let faceH = dist(pos[7][0], pos[7][1], pos[33][0], pos[33][1]) || 1;
+  let mouthH = dist(pos[60][0], pos[60][1], pos[57][0], pos[57][1]);
+  currentMetrics.mouth = constrain(mouthH / faceH, 0, 1);
+  let eyeToNose = dist(pos[27][0], pos[27][1], pos[62][0], pos[62][1]); 
+  currentMetrics.eye = constrain((eyeToNose / faceH) - 0.2, 0, 1); 
+  let browDist = dist(pos[24][0], pos[24][1], pos[27][0], pos[27][1]);
+  currentMetrics.brow = constrain((browDist / faceH) - 0.1, 0, 1);
+  let angle = abs(atan2(pos[7][0] - pos[33][0], pos[7][1] - pos[33][1])); 
+  currentMetrics.tilt = constrain(angle, 0, 0.5);
+}
+
+function matchEmotions() {
+  for (let i = 0; i < EMOTIONS.length; i++) {
+    let t = EMOTIONS[i].metrics;
+    let distVal = sqrt(
+        sq(currentMetrics.mouth - t.mouth)*2 + 
+        sq(currentMetrics.eye - t.eye) + 
+        sq(currentMetrics.brow - t.brow)*1.5 + 
+        sq(currentMetrics.tilt - t.tilt)
+    );
+    emotionScores[i] = 1 / (1 + distVal * 10); 
+  }
+}
+
+function updateHUD(dom, top3) {
+    if (appState !== 'ANALYZING') return;
+    
+    document.getElementById('main-emotion-title').innerText = dom.name;
+    document.getElementById('main-emotion-title').style.color = dom.color;
+    document.getElementById('main-emotion-group').innerText = dom.group.toUpperCase() + " ZONE";
+    
+    let listHTML = "";
+    top3.forEach(item => {
+        listHTML += `
+            <div class="stat-row">
+                <span class="stat-name">${item.name}</span>
+                <span class="stat-val" style="color:${item.color}">${item.percent}%</span>
+            </div>
+        `;
+    });
+    document.getElementById('stats-list').innerHTML = listHTML;
+}
+
+</script>
+</body>
+</html>
